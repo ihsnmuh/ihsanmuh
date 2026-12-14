@@ -1,0 +1,44 @@
+name: Load env from Bitwarden
+description: Install a pinned bws CLI and write a Bitwarden Secrets Manager project to a dotenv file.
+
+inputs:
+  access-token:
+    description: Bitwarden machine account access token
+    required: true
+  project-id:
+    description: Bitwarden Secrets Manager project ID
+    required: true
+  output:
+    description: Path of the dotenv file to write
+    required: false
+    default: .env
+
+runs:
+  using: composite
+  steps:
+    - name: Install bws CLI
+      shell: bash
+      env:
+        BWS_VERSION: '2.1.0'
+        BWS_SHA256: ba8233c3a4aee5d43e3c73bbd04d99e9bc5aba13bbbfd06d89b073abe732b860
+      run: |
+        BWS_ZIP="bws-x86_64-unknown-linux-gnu-${BWS_VERSION}.zip"
+        curl -fsSL -o "$RUNNER_TEMP/$BWS_ZIP" \
+          "https://github.com/bitwarden/sdk-sm/releases/download/bws-v${BWS_VERSION}/$BWS_ZIP"
+        echo "$BWS_SHA256  $RUNNER_TEMP/$BWS_ZIP" | sha256sum -c -
+        unzip -q -o "$RUNNER_TEMP/$BWS_ZIP" -d "$RUNNER_TEMP/bws"
+        rm -f "$RUNNER_TEMP/$BWS_ZIP"
+        echo "$RUNNER_TEMP/bws" >> "$GITHUB_PATH"
+
+    - name: Write dotenv file
+      shell: bash
+      env:
+        BWS_ACCESS_TOKEN: ${{ inputs.access-token }}
+        BW_PROJECT_ID: ${{ inputs.project-id }}
+        OUTPUT: ${{ inputs.output }}
+      run: |
+        umask 077
+        bws secret list "$BW_PROJECT_ID" -o json \
+          | node "$GITHUB_WORKSPACE/scripts/bitwarden-env.mjs" > "$OUTPUT.tmp"
+        mv "$OUTPUT.tmp" "$OUTPUT"
+        echo "Loaded $(wc -l < "$OUTPUT") variables from Bitwarden"

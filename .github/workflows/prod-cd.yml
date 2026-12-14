@@ -15,41 +15,33 @@ concurrency:
   group: production-deployment
   cancel-in-progress: false
 
-env:
-  BWS_VERSION: '2.1.0'
-
 jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 15
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
 
     steps:
-      - name: Install Bitwarden Secrets Manager CLI
-        shell: bash
-        run: |
-          BWS_ZIP="bws-x86_64-unknown-linux-gnu-${BWS_VERSION}.zip"
-          BASE="https://github.com/bitwarden/sdk-sm/releases/download/bws-v${BWS_VERSION}"
-          curl -fsSL -o "$BWS_ZIP" "$BASE/$BWS_ZIP"
-          curl -fsSL -o bws-checksums.txt "$BASE/bws-sha256-checksums-${BWS_VERSION}.txt"
-          grep " $BWS_ZIP\$" bws-checksums.txt | sha256sum -c -
-          unzip -q "$BWS_ZIP" -d "$RUNNER_TEMP/bws"
-          echo "$RUNNER_TEMP/bws" >> "$GITHUB_PATH"
-          rm -f "$BWS_ZIP" bws-checksums.txt
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Load runtime env from Bitwarden
+        uses: ./.github/actions/load-bitwarden-env
+        with:
+          access-token: ${{ secrets.BW_ACCESS_TOKEN }}
+          project-id: ${{ secrets.BW_PROJECT_ID }}
+          output: ${{ runner.temp }}/deploy.env
+
+      - name: Encode env for transfer
         shell: bash
-        env:
-          BWS_ACCESS_TOKEN: ${{ secrets.BW_ACCESS_TOKEN }}
-          BW_PROJECT_ID: ${{ secrets.BW_PROJECT_ID }}
         run: |
-          ENV_CONTENT=$(bws secret list "$BW_PROJECT_ID" -o json | jq -r '.[] | "\(.key)=\(.value)"')
-          [ -n "$ENV_CONTENT" ] || { echo "No secrets returned from Bitwarden"; exit 1; }
-          ENV_B64=$(printf '%s\n' "$ENV_CONTENT" | base64 -w0)
+          ENV_B64=$(base64 -w0 < "$RUNNER_TEMP/deploy.env")
+          rm -f "$RUNNER_TEMP/deploy.env"
           echo "::add-mask::$ENV_B64"
           echo "ENV_B64=$ENV_B64" >> "$GITHUB_ENV"
-          echo "Loaded $(printf '%s\n' "$ENV_CONTENT" | wc -l) variables from Bitwarden"
 
       - name: Deploy using SSH
         env:
