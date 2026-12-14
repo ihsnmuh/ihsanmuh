@@ -38,28 +38,6 @@ jobs:
       - name: Install dependencies
         run: yarn install --immutable
 
-      - name: Install Bitwarden Secrets Manager CLI
-        shell: bash
-        run: |
-          BWS_ZIP="bws-x86_64-unknown-linux-gnu-${BWS_VERSION}.zip"
-          BASE="https://github.com/bitwarden/sdk-sm/releases/download/bws-v${BWS_VERSION}"
-          curl -fsSL -o "$BWS_ZIP" "$BASE/$BWS_ZIP"
-          curl -fsSL -o bws-checksums.txt "$BASE/bws-sha256-checksums-${BWS_VERSION}.txt"
-          grep " $BWS_ZIP\$" bws-checksums.txt | sha256sum -c -
-          unzip -q "$BWS_ZIP" -d "$RUNNER_TEMP/bws"
-          echo "$RUNNER_TEMP/bws" >> "$GITHUB_PATH"
-          rm -f "$BWS_ZIP" bws-checksums.txt
-
-      - name: Create .env from Bitwarden
-        shell: bash
-        env:
-          BWS_ACCESS_TOKEN: ${{ secrets.BW_ACCESS_TOKEN }}
-          BW_PROJECT_ID: ${{ secrets.BW_PROJECT_ID }}
-        run: |
-          bws secret list "$BW_PROJECT_ID" -o json | jq -r '.[] | "\(.key)=\(.value)"' > .env
-          [ -s .env ] || { echo "No secrets returned from Bitwarden"; exit 1; }
-          echo "Loaded $(wc -l < .env) variables from Bitwarden"
-
       - name: Check code formatting
         run: yarn format:check
 
@@ -76,6 +54,7 @@ jobs:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
     needs: lint
+    environment: production
     timeout-minutes: 30
     if: github.ref == 'refs/heads/master' && github.event_name == 'push'
 
