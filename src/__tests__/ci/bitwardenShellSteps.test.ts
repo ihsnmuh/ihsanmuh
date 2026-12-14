@@ -198,22 +198,17 @@ describe('deploy script', () => {
     'compose pull',
     'compose run --rm app node node_modules/prisma/build/index.js migrate deploy',
     'compose run --rm app node node_modules/prisma/build/index.js db seed',
-  ])(
-    'restores the previous .env when "docker %s" fails before the restart',
-    (failOn) => {
-      const { result, env, backup } = deploy({ failOn });
+    'compose up -d --remove-orphans',
+  ])('restores the previous .env when "docker %s" fails', (failOn) => {
+    const { result, env, backup } = deploy({ failOn });
 
-      expect(result.status).not.toBe(0);
-      expect(env).toBe(OLD_ENV);
-      expect(backup).toBeNull();
-      expect(result.stdout).toContain('restored previous .env');
-    },
-  );
+    expect(result.status).not.toBe(0);
+    expect(env).toBe(OLD_ENV);
+    expect(backup).toBeNull();
+    expect(result.stdout).toContain('restored previous .env');
+  });
 
-  it.each([
-    ['"docker compose up" fails', { failOn: 'compose up -d --remove-orphans' }],
-    ['the health check fails', { health: 'unhealthy' }],
-  ])(
+  it.each([['the health check fails', { health: 'unhealthy' }]])(
     'keeps the new .env the containers were started with when %s',
     (_, options) => {
       const { result, env, backup } = deploy(options);

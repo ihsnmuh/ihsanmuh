@@ -48,7 +48,6 @@ jobs:
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          ENV_B64: ${{ env.ENV_B64 }}
         uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.HOST }}
@@ -73,7 +72,7 @@ jobs:
             finish_env() {
               if [ "$ENV_APPLIED" != 1 ] && [ -f .env.bak ]; then
                 mv .env.bak .env
-                echo "Deployment failed before the app was restarted, restored previous .env"
+                echo "Deployment failed before the new containers were running, restored previous .env"
               fi
               rm -f .env.bak
             }
@@ -92,8 +91,8 @@ jobs:
             docker compose run --rm app node node_modules/prisma/build/index.js db seed || { echo "Seed failed!"; exit 1; }
 
             echo "Starting application..."
-            ENV_APPLIED=1
             docker compose up -d --remove-orphans || { echo "Failed to start container!"; exit 1; }
+            ENV_APPLIED=1
 
             echo "Waiting for health check..."
             CONTAINER_ID=$(docker compose ps -q app)

@@ -4,8 +4,10 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
 type TStep = {
+  name?: string;
   uses?: string;
   run?: string;
+  env?: Record<string, string>;
   with?: Record<string, string>;
 };
 
@@ -28,7 +30,9 @@ const PRODUCTION_ENVIRONMENT = 'production';
 const LOAD_ENV_ACTION = './.github/actions/load-bitwarden-env';
 const PUSH_ONLY = /github\.event_name == 'push'/;
 const DISPATCH_FROM_MASTER =
-  /github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/master'/;
+  "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'";
+const WORKFLOW_RUN_FROM_PUSH =
+  "github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'";
 
 const workflowFiles = fs
   .readdirSync(WORKFLOWS_DIR)
@@ -59,6 +63,38 @@ const isPushOnly = (condition: string | undefined): boolean =>
   PUSH_ONLY.test(condition) &&
   !condition.includes('||') &&
   !condition.includes('pull_request');
+
+/**
+ * Splits a job condition into its top-level `||` clauses, without the
+ * `${{ }}` wrapper and surrounding parentheses.
+ */
+const orClauses = (condition: string): string[] =>
+  condition
+    .replace(/^\s*\$\{\{\s*|\s*\}\}\s*$/g, '')
+    .split('||')
+    .map((clause) =>
+      clause
+        .trim()
+        .replace(/^\((.*)\)$/, '$1')
+        .trim(),
+    );
+
+/**
+ * Whether a manually dispatchable job can only run from master: the
+ * condition must allow dispatch from master and every other `||` clause
+ * must be the successful workflow_run push clause.
+ */
+const dispatchOnlyFromMaster = (condition: string | undefined): boolean => {
+  if (!condition) return false;
+  const clauses = orClauses(condition);
+  return (
+    clauses.includes(DISPATCH_FROM_MASTER) &&
+    clauses.every(
+      (clause) =>
+        clause === DISPATCH_FROM_MASTER || clause === WORKFLOW_RUN_FROM_PUSH,
+    )
+  );
+};
 
 const jobsUsingBitwarden = (workflow: TWorkflow) =>
   Object.entries(workflow.jobs).filter(([, job]) => usesBitwarden(job));
@@ -92,6 +128,20 @@ describe('workflow rule helpers', () => {
     ["github.ref == 'refs/heads/master' && github.event_name == 'push'", true],
   ])('isPushOnly(%j) is %s', (condition, expected) => {
     expect(isPushOnly(condition)).toBe(expected);
+  });
+
+  it.each([
+    [undefined, false],
+    [`\${{ ${DISPATCH_FROM_MASTER} }}`, true],
+    [`\${{ (${DISPATCH_FROM_MASTER}) || (${WORKFLOW_RUN_FROM_PUSH}) }}`, true],
+    [`\${{ ${DISPATCH_FROM_MASTER} || always() }}`, false],
+    [
+      `\${{ (${DISPATCH_FROM_MASTER}) || github.event_name == 'workflow_dispatch' }}`,
+      false,
+    ],
+    ["github.event_name == 'workflow_dispatch'", false],
+  ])('dispatchOnlyFromMaster(%j) is %s', (condition, expected) => {
+    expect(dispatchOnlyFromMaster(condition)).toBe(expected);
   });
 });
 
@@ -133,9 +183,9 @@ describe.each(workflowFiles)('workflow %s', (file: string) => {
 
     for (const [name, job] of jobs) {
       expect(
-        job.if ?? '',
-        `job "${name}" reads a Bitwarden secret and can be dispatched from any branch`,
-      ).toMatch(DISPATCH_FROM_MASTER);
+        dispatchOnlyFromMaster(job.if),
+        `job "${name}" reads a Bitwarden secret and can be dispatched from any branch: ${job.if}`,
+      ).toBe(true);
     }
   });
 
@@ -154,13 +204,38 @@ describe.each(workflowFiles)('workflow %s', (file: string) => {
     if (!triggers(workflow).includes('workflow_run')) return;
 
     for (const [name, job] of jobs) {
-      const checkout = (job.steps ?? []).find((step) =>
+      const checkouts = (job.steps ?? []).filter((step) =>
         step.uses?.startsWith('actions/checkout@'),
       );
       expect(
-        checkout?.with?.ref ?? '',
-        `job "${name}" checks out the commit from workflow_run`,
-      ).toContain('github.event.workflow_run.head_sha');
+        checkouts.length,
+        `job "${name}" checks out the repo`,
+      ).toBeGreaterThan(0);
+      for (const checkout of checkouts) {
+        expect(
+          checkout.with?.ref ?? '',
+          `job "${name}" checks out the commit from workflow_run`,
+        ).toContain('github.event.workflow_run.head_sha');
+      }
+    }
+  });
+
+  it('passes values from $GITHUB_ENV to later steps without an env-context override', () => {
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      const exported = new Set<string>();
+      for (const step of job.steps ?? []) {
+        for (const key of Object.keys(step.env ?? {})) {
+          expect(
+            exported.has(key) ? key : null,
+            `job "${name}" step "${step.name}" overrides ${key} from $GITHUB_ENV`,
+          ).toBeNull();
+        }
+        for (const match of (step.run ?? '').matchAll(
+          /echo "([A-Z_][A-Z0-9_]*)=[^"]*" >> "\$GITHUB_ENV"/g,
+        )) {
+          exported.add(match[1] ?? '');
+        }
+      }
     }
   });
 });
