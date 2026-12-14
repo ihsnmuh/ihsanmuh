@@ -25,10 +25,13 @@ type TWorkflow = {
 };
 
 const WORKFLOWS_DIR = path.resolve(__dirname, '../../../.github/workflows');
-const SECRET_PATTERN = /secrets\s*(?:\.\s*BW_|\[\s*['"]BW_)/;
+const SECRET_PATTERN = /secrets\s*(?:\.\s*BW_|\[\s*\\?['"]BW_)/;
 const PRODUCTION_ENVIRONMENT = 'production';
 const LOAD_ENV_ACTION = './.github/actions/load-bitwarden-env';
 const PUSH_ONLY = /github\.event_name == 'push'/;
+const NEGATION = /!(?!=)/;
+const GITHUB_ENV_WRITE = />>\s*"?\$\{?GITHUB_ENV\}?"?/;
+const EXPORTED_NAME = /(?:^|[\s'"])([A-Za-z_][A-Za-z0-9_]*)(?:=|<<)/;
 const DISPATCH_FROM_MASTER =
   "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'";
 const WORKFLOW_RUN_FROM_PUSH =
@@ -49,20 +52,41 @@ const environmentName = (job: TJob): string | undefined =>
 
 /**
  * Whether a job can read Bitwarden secrets, through `secrets.BW_*`,
- * `secrets['BW_*']` or `secrets: inherit` into a reusable workflow.
+ * `secrets['BW_*']`, `secrets["BW_*"]` or `secrets: inherit` into a
+ * reusable workflow.
  */
 const usesBitwarden = (job: TJob): boolean =>
   job.secrets === 'inherit' || SECRET_PATTERN.test(JSON.stringify(job));
 
 /**
  * Whether a job condition limits the job to push events, with no `||`
- * branch that could let a pull_request event through.
+ * branch or `!` negation that could let a pull_request event through.
  */
 const isPushOnly = (condition: string | undefined): boolean =>
   !!condition &&
   PUSH_ONLY.test(condition) &&
+  !NEGATION.test(condition) &&
   !condition.includes('||') &&
   !condition.includes('pull_request');
+
+/**
+ * Names a step's `run` script writes to `$GITHUB_ENV`. Throws on a write
+ * whose variable name cannot be read, so it is never silently skipped.
+ */
+const githubEnvExports = (run: string): string[] =>
+  run
+    .split('\n')
+    .filter((line) => GITHUB_ENV_WRITE.test(line))
+    .map((line) => {
+      const command = line.slice(0, line.search(GITHUB_ENV_WRITE));
+      const name = command.match(EXPORTED_NAME)?.[1];
+      if (!name) {
+        throw new Error(
+          `Cannot read the variable written to $GITHUB_ENV: ${line.trim()}`,
+        );
+      }
+      return name;
+    });
 
 /**
  * Splits a job condition into its top-level `||` clauses, without the
@@ -106,6 +130,10 @@ describe('workflow rule helpers', () => {
       'bracket access',
       { steps: [{ with: { t: "${{ secrets['BW_TOKEN'] }}" } }] },
     ],
+    [
+      'double-quoted bracket access',
+      { steps: [{ with: { t: '${{ secrets["BW_TOKEN"] }}' } }] },
+    ],
     ['secrets: inherit', { secrets: 'inherit' }],
   ])('detects Bitwarden secrets read through %s', (_, job) => {
     expect(usesBitwarden(job as TJob)).toBe(true);
@@ -125,6 +153,9 @@ describe('workflow rule helpers', () => {
       false,
     ],
     ["github.event_name == 'push' || always()", false],
+    ["!(github.event_name == 'push')", false],
+    ["${{ !(github.event_name == 'push') }}", false],
+    ["github.ref != 'refs/heads/dev' && github.event_name == 'push'", true],
     ["github.ref == 'refs/heads/master' && github.event_name == 'push'", true],
   ])('isPushOnly(%j) is %s', (condition, expected) => {
     expect(isPushOnly(condition)).toBe(expected);
@@ -142,6 +173,23 @@ describe('workflow rule helpers', () => {
     ["github.event_name == 'workflow_dispatch'", false],
   ])('dispatchOnlyFromMaster(%j) is %s', (condition, expected) => {
     expect(dispatchOnlyFromMaster(condition)).toBe(expected);
+  });
+
+  it.each([
+    ['echo "FOO=bar" >> "$GITHUB_ENV"', ['FOO']],
+    ['echo FOO=bar >> $GITHUB_ENV', ['FOO']],
+    ['echo "FOO=bar" >>"${GITHUB_ENV}"', ['FOO']],
+    ['printf \'FOO=%s\\n\' "$x" >> "$GITHUB_ENV"', ['FOO']],
+    ['echo "FOO<<EOF" >> "$GITHUB_ENV"', ['FOO']],
+    ['echo "FOO=bar" >> "$GITHUB_OUTPUT"', []],
+  ])('githubEnvExports(%j) is %j', (run, expected) => {
+    expect(githubEnvExports(run)).toEqual(expected);
+  });
+
+  it('fails on a $GITHUB_ENV write whose variable name cannot be read', () => {
+    expect(() =>
+      githubEnvExports(`printf '%s=%s\\n' "$NAME" "$VALUE" >> "$GITHUB_ENV"`),
+    ).toThrow('Cannot read the variable written to $GITHUB_ENV');
   });
 });
 
@@ -230,10 +278,8 @@ describe.each(workflowFiles)('workflow %s', (file: string) => {
             `job "${name}" step "${step.name}" overrides ${key} from $GITHUB_ENV`,
           ).toBeNull();
         }
-        for (const match of (step.run ?? '').matchAll(
-          /echo "([A-Z_][A-Z0-9_]*)=[^"]*" >> "\$GITHUB_ENV"/g,
-        )) {
-          exported.add(match[1] ?? '');
+        for (const exportedName of githubEnvExports(step.run ?? '')) {
+          exported.add(exportedName);
         }
       }
     }

@@ -48,13 +48,14 @@ jobs:
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.PRIVATE_KEY }}
           port: 22
-          envs: DOCKERHUB_USERNAME,DOCKERHUB_TOKEN,ENV_B64
+          envs: DOCKERHUB_USERNAME,DOCKERHUB_TOKEN,ENV_B64,DEPLOY_SHA
           script: |
             set -e
 
@@ -68,21 +69,36 @@ jobs:
             rm -f .env.bak
             if [ -f .env ]; then cp -p .env .env.bak; fi
 
+            IMAGE="${DOCKERHUB_USERNAME:-ihsanmuh}/ihsanmuh-web"
+            IMAGE_TAG=$(printf '%s' "$DEPLOY_SHA" | cut -c1-7)
+            [ -n "$IMAGE_TAG" ] || { rm -f .env.tmp .env.bak; echo "No commit to deploy!"; exit 1; }
+            PREVIOUS_IMAGE=$(docker image inspect --format '{{.Id}}' "$IMAGE:latest" 2>/dev/null || true)
+
             ENV_APPLIED=0
+            CONTAINERS_STARTED=0
             finish_env() {
               if [ "$ENV_APPLIED" != 1 ] && [ -f .env.bak ]; then
                 mv .env.bak .env
-                echo "Deployment failed before the new containers were running, restored previous .env"
+                echo "Deployment failed, restored previous .env"
+                if [ -n "$PREVIOUS_IMAGE" ]; then
+                  docker tag "$PREVIOUS_IMAGE" "$IMAGE:latest" || echo "Failed to restore the previous image tag!"
+                  if [ "$CONTAINERS_STARTED" = 1 ]; then
+                    docker compose up -d --remove-orphans \
+                      && echo "Restarted the previous image with the previous .env" \
+                      || echo "Failed to restart the previous deployment!"
+                  fi
+                fi
               fi
               rm -f .env.bak
             }
             trap finish_env EXIT
             mv .env.tmp .env
 
-            echo "Pulling latest Docker image..."
+            echo "Pulling image $IMAGE:$IMAGE_TAG..."
             echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
-            docker compose pull || { docker logout; echo "Failed to pull image!"; exit 1; }
+            docker pull "$IMAGE:$IMAGE_TAG" || { docker logout; echo "Failed to pull image!"; exit 1; }
             docker logout
+            docker tag "$IMAGE:$IMAGE_TAG" "$IMAGE:latest"
 
             echo "Running database migrations..."
             docker compose run --rm app node node_modules/prisma/build/index.js migrate deploy || { echo "Migration failed!"; exit 1; }
@@ -91,8 +107,8 @@ jobs:
             docker compose run --rm app node node_modules/prisma/build/index.js db seed || { echo "Seed failed!"; exit 1; }
 
             echo "Starting application..."
+            CONTAINERS_STARTED=1
             docker compose up -d --remove-orphans || { echo "Failed to start container!"; exit 1; }
-            ENV_APPLIED=1
 
             echo "Waiting for health check..."
             CONTAINER_ID=$(docker compose ps -q app)
@@ -110,6 +126,7 @@ jobs:
               exit 1
             fi
             echo "Container is healthy!"
+            ENV_APPLIED=1
 
             echo "Cleaning up old images..."
             docker image prune -f || echo "Warning: failed to prune old images"
