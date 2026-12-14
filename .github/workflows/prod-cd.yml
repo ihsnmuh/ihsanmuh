@@ -6,6 +6,7 @@ on:
     types:
       - completed
     branches: ['master']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,10 +18,32 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: production
     timeout-minutes: 15
-    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Load runtime env from Bitwarden
+        uses: ./.github/actions/load-bitwarden-env
+        with:
+          access-token: ${{ secrets.BW_ACCESS_TOKEN }}
+          project-id: ${{ secrets.BW_PROJECT_ID }}
+          output: ${{ runner.temp }}/deploy.env
+
+      - name: Encode env for transfer
+        shell: bash
+        run: |
+          ENV_B64=$(base64 -w0 < "$RUNNER_TEMP/deploy.env")
+          rm -f "$RUNNER_TEMP/deploy.env"
+          echo "::add-mask::$ENV_B64"
+          echo "ENV_B64=$ENV_B64" >> "$GITHUB_ENV"
+
       - name: Deploy using SSH
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -31,13 +54,30 @@ jobs:
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.PRIVATE_KEY }}
           port: 22
-          envs: DOCKERHUB_USERNAME,DOCKERHUB_TOKEN
+          envs: DOCKERHUB_USERNAME,DOCKERHUB_TOKEN,ENV_B64
           script: |
             set -e
 
             echo "Starting deployment..."
 
             cd ~/apps/fe/ihsanmuh/ || { echo "Directory not found!"; exit 1; }
+
+            echo "Writing .env from Bitwarden..."
+            (umask 077 && printf '%s' "$ENV_B64" | base64 -d > .env.tmp)
+            [ -s .env.tmp ] || { rm -f .env.tmp; echo "Empty env from Bitwarden!"; exit 1; }
+            rm -f .env.bak
+            if [ -f .env ]; then cp -p .env .env.bak; fi
+
+            ENV_APPLIED=0
+            finish_env() {
+              if [ "$ENV_APPLIED" != 1 ] && [ -f .env.bak ]; then
+                mv .env.bak .env
+                echo "Deployment failed before the new containers were running, restored previous .env"
+              fi
+              rm -f .env.bak
+            }
+            trap finish_env EXIT
+            mv .env.tmp .env
 
             echo "Pulling latest Docker image..."
             echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
@@ -52,6 +92,7 @@ jobs:
 
             echo "Starting application..."
             docker compose up -d --remove-orphans || { echo "Failed to start container!"; exit 1; }
+            ENV_APPLIED=1
 
             echo "Waiting for health check..."
             CONTAINER_ID=$(docker compose ps -q app)
@@ -71,6 +112,6 @@ jobs:
             echo "Container is healthy!"
 
             echo "Cleaning up old images..."
-            docker image prune -f
+            docker image prune -f || echo "Warning: failed to prune old images"
 
             echo "Deployment completed successfully."
