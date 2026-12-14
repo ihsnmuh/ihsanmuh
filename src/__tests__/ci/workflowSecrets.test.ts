@@ -178,7 +178,8 @@ describe('load-bitwarden-env action', () => {
   });
 
   it('writes the dotenv file through the validating script', () => {
-    expect(action).toContain('scripts/bitwarden-env.mjs');
+    expect(action).toContain('node "$GITHUB_ACTION_PATH/bitwarden-env.mjs"');
+    expect(action).not.toContain('GITHUB_WORKSPACE');
     expect(action).not.toMatch(/\bjq\b/);
   });
 });

@@ -69,14 +69,15 @@ jobs:
             rm -f .env.bak
             if [ -f .env ]; then cp -p .env .env.bak; fi
 
-            DEPLOY_OK=0
-            restore_env() {
-              if [ "$DEPLOY_OK" != 1 ] && [ -f .env.bak ]; then
+            ENV_APPLIED=0
+            finish_env() {
+              if [ "$ENV_APPLIED" != 1 ] && [ -f .env.bak ]; then
                 mv .env.bak .env
-                echo "Deployment failed, restored previous .env"
+                echo "Deployment failed before the app was restarted, restored previous .env"
               fi
+              rm -f .env.bak
             }
-            trap restore_env EXIT
+            trap finish_env EXIT
             mv .env.tmp .env
 
             echo "Pulling latest Docker image..."
@@ -91,6 +92,7 @@ jobs:
             docker compose run --rm app node node_modules/prisma/build/index.js db seed || { echo "Seed failed!"; exit 1; }
 
             echo "Starting application..."
+            ENV_APPLIED=1
             docker compose up -d --remove-orphans || { echo "Failed to start container!"; exit 1; }
 
             echo "Waiting for health check..."
@@ -111,7 +113,6 @@ jobs:
             echo "Container is healthy!"
 
             echo "Cleaning up old images..."
-            docker image prune -f
+            docker image prune -f || echo "Warning: failed to prune old images"
 
-            DEPLOY_OK=1
             echo "Deployment completed successfully."

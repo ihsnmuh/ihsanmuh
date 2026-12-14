@@ -22,6 +22,10 @@ runs:
         BWS_VERSION: '2.1.0'
         BWS_SHA256: ba8233c3a4aee5d43e3c73bbd04d99e9bc5aba13bbbfd06d89b073abe732b860
       run: |
+        if [ "$RUNNER_OS" != Linux ] || [ "$RUNNER_ARCH" != X64 ]; then
+          echo "::error::load-bitwarden-env supports Linux X64 runners only (got $RUNNER_OS $RUNNER_ARCH)"
+          exit 1
+        fi
         BWS_ZIP="bws-x86_64-unknown-linux-gnu-${BWS_VERSION}.zip"
         curl -fsSL -o "$RUNNER_TEMP/$BWS_ZIP" \
           "https://github.com/bitwarden/sdk-sm/releases/download/bws-v${BWS_VERSION}/$BWS_ZIP"
@@ -40,6 +44,6 @@ runs:
         umask 077
         trap 'rm -f "$OUTPUT.tmp"' EXIT
         bws secret list "$BW_PROJECT_ID" -o json \
-          | node "$GITHUB_WORKSPACE/scripts/bitwarden-env.mjs" > "$OUTPUT.tmp"
+          | node "$GITHUB_ACTION_PATH/bitwarden-env.mjs" > "$OUTPUT.tmp"
         mv "$OUTPUT.tmp" "$OUTPUT"
         echo "Loaded $(wc -l < "$OUTPUT") variables from Bitwarden"

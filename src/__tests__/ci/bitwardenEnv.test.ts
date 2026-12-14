@@ -6,9 +6,15 @@ import path from 'path';
 import { Readable } from 'stream';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { readStream, toDotenv } from '../../../scripts/bitwarden-env.mjs';
+import {
+  readStream,
+  toDotenv,
+} from '../../../.github/actions/load-bitwarden-env/bitwarden-env.mjs';
 
-const SCRIPT = path.resolve(__dirname, '../../../scripts/bitwarden-env.mjs');
+const SCRIPT = path.resolve(
+  __dirname,
+  '../../../.github/actions/load-bitwarden-env/bitwarden-env.mjs',
+);
 
 const secret = (key: unknown, value: unknown) => ({ id: 'id', key, value });
 
@@ -38,6 +44,12 @@ describe('toDotenv', () => {
   ])('rejects a value the env parsers would change (%j)', (value) => {
     expect(() => toDotenv([secret('VALUE', value)])).toThrow(
       'Secret VALUE contains a quote, $, backslash or line break',
+    );
+  });
+
+  it('only suggests percent-encoding inside URLs', () => {
+    expect(() => toDotenv([secret('VALUE', 'a$b')])).toThrow(
+      /Change the value; inside a URL such as DATABASE_URL, percent-encode it instead/,
     );
   });
 
@@ -117,6 +129,21 @@ describe('bitwarden-env CLI', () => {
 
   it('prints dotenv content for valid input', () => {
     expect(run(JSON.stringify([secret('A', '1')]))).toBe("A='1'\n");
+  });
+
+  it('runs when launched through a symlink', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bwenv-link-'));
+    const link = path.join(dir, 'bitwarden-env.mjs');
+    try {
+      fs.symlinkSync(SCRIPT, link);
+      const output = execFileSync(process.execPath, [link], {
+        input: JSON.stringify([secret('A', '1')]),
+        encoding: 'utf8',
+      });
+      expect(output).toBe("A='1'\n");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('exits non-zero without printing secrets for invalid input', () => {

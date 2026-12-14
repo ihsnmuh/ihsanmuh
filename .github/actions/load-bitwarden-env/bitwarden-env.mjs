@@ -1,3 +1,4 @@
+import { realpathSync } from 'fs';
 import { pathToFileURL } from 'url';
 
 const KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -37,8 +38,9 @@ export function toDotenv(secrets) {
     }
     if (UNSUPPORTED_VALUE.test(value)) {
       throw new Error(
-        `Secret ${key} contains a quote, $, backslash or line break; ` +
-          "percent-encode it (e.g. %24 for $, %27 for ') or change the value",
+        `Secret ${key} contains a quote, $, backslash or line break. ` +
+          'Change the value; inside a URL such as DATABASE_URL, ' +
+          "percent-encode it instead (%24 for $, %27 for ').",
       );
     }
     if (seen.has(key)) {
@@ -79,9 +81,21 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+/**
+ * Whether this module is the script Node was started with, also when it was
+ * launched through a symlink.
+ */
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   main();
 }
