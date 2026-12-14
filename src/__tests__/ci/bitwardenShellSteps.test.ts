@@ -130,12 +130,21 @@ describe('load-bitwarden-env action', () => {
     });
 
     it.each([
-      ['bws fails', 'exit 1'],
-      ['a value is rejected', `echo '[{"key":"A","value":"p$w"}]'`],
-    ])('leaves no dotenv or temp file when %s', (_, bwsScript) => {
+      [
+        'bws fails',
+        'echo "bws: unauthorized" >&2; exit 1',
+        'bws: unauthorized',
+      ],
+      [
+        'a value is rejected',
+        `echo '[{"key":"A","value":"p$w"}]'`,
+        'bitwarden-env: Secret A contains',
+      ],
+    ])('leaves no dotenv or temp file when %s', (_, bwsScript, reason) => {
       const { result, output } = run(bwsScript);
 
       expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(reason);
       expect(fs.existsSync(output)).toBe(false);
       expect(fs.existsSync(`${output}.tmp`)).toBe(false);
     });

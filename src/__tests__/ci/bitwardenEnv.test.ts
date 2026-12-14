@@ -47,7 +47,7 @@ describe('toDotenv', () => {
     );
   });
 
-  it('only suggests percent-encoding inside URLs', () => {
+  it('tells the user to change the value or percent-encode it in a URL', () => {
     expect(() => toDotenv([secret('VALUE', 'a$b')])).toThrow(
       /Change the value; inside a URL such as DATABASE_URL, percent-encode it instead/,
     );
