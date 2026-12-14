@@ -6,23 +6,29 @@ import { parse } from 'yaml';
 type TStep = {
   uses?: string;
   run?: string;
+  with?: Record<string, string>;
 };
 
 type TJob = {
   if?: string;
   environment?: string | { name: string };
+  secrets?: unknown;
   steps?: TStep[];
 };
 
 type TWorkflow = {
   on: Record<string, unknown> | string | string[];
+  env?: Record<string, string>;
   jobs: Record<string, TJob>;
 };
 
 const WORKFLOWS_DIR = path.resolve(__dirname, '../../../.github/workflows');
-const SECRET_PATTERN = /secrets\.BW_[A-Z_]+/;
+const SECRET_PATTERN = /secrets\s*(?:\.\s*BW_|\[\s*['"]BW_)/;
 const PRODUCTION_ENVIRONMENT = 'production';
 const LOAD_ENV_ACTION = './.github/actions/load-bitwarden-env';
+const PUSH_ONLY = /github\.event_name == 'push'/;
+const DISPATCH_FROM_MASTER =
+  /github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/master'/;
 
 const workflowFiles = fs
   .readdirSync(WORKFLOWS_DIR)
@@ -38,12 +44,56 @@ const environmentName = (job: TJob): string | undefined =>
   typeof job.environment === 'string' ? job.environment : job.environment?.name;
 
 /**
- * Returns the jobs of a workflow whose definition reads a Bitwarden secret.
+ * Whether a job can read Bitwarden secrets, through `secrets.BW_*`,
+ * `secrets['BW_*']` or `secrets: inherit` into a reusable workflow.
  */
+const usesBitwarden = (job: TJob): boolean =>
+  job.secrets === 'inherit' || SECRET_PATTERN.test(JSON.stringify(job));
+
+/**
+ * Whether a job condition limits the job to push events, with no `||`
+ * branch that could let a pull_request event through.
+ */
+const isPushOnly = (condition: string | undefined): boolean =>
+  !!condition &&
+  PUSH_ONLY.test(condition) &&
+  !condition.includes('||') &&
+  !condition.includes('pull_request');
+
 const jobsUsingBitwarden = (workflow: TWorkflow) =>
-  Object.entries(workflow.jobs).filter(([, job]) =>
-    SECRET_PATTERN.test(JSON.stringify(job)),
-  );
+  Object.entries(workflow.jobs).filter(([, job]) => usesBitwarden(job));
+
+describe('workflow rule helpers', () => {
+  it.each([
+    ['dot access', { steps: [{ with: { t: '${{ secrets.BW_TOKEN }}' } }] }],
+    [
+      'bracket access',
+      { steps: [{ with: { t: "${{ secrets['BW_TOKEN'] }}" } }] },
+    ],
+    ['secrets: inherit', { secrets: 'inherit' }],
+  ])('detects Bitwarden secrets read through %s', (_, job) => {
+    expect(usesBitwarden(job as TJob)).toBe(true);
+  });
+
+  it('ignores jobs without Bitwarden secrets', () => {
+    expect(
+      usesBitwarden({ steps: [{ with: { t: '${{ secrets.OTHER }}' } }] }),
+    ).toBe(false);
+  });
+
+  it.each([
+    [undefined, false],
+    ["github.event_name == 'pull_request'", false],
+    [
+      "github.event_name == 'push' || github.event_name == 'pull_request'",
+      false,
+    ],
+    ["github.event_name == 'push' || always()", false],
+    ["github.ref == 'refs/heads/master' && github.event_name == 'push'", true],
+  ])('isPushOnly(%j) is %s', (condition, expected) => {
+    expect(isPushOnly(condition)).toBe(expected);
+  });
+});
 
 describe.each(workflowFiles)('workflow %s', (file: string) => {
   const raw = fs.readFileSync(path.join(WORKFLOWS_DIR, file), 'utf8');
@@ -52,6 +102,10 @@ describe.each(workflowFiles)('workflow %s', (file: string) => {
 
   it('has at least one job (sanity check for the parser)', () => {
     expect(Object.keys(workflow.jobs).length).toBeGreaterThan(0);
+  });
+
+  it('does not expose Bitwarden secrets in workflow-level env', () => {
+    expect(JSON.stringify(workflow.env ?? {})).not.toMatch(SECRET_PATTERN);
   });
 
   it('only reads Bitwarden secrets from jobs bound to the production environment', () => {
@@ -68,9 +122,9 @@ describe.each(workflowFiles)('workflow %s', (file: string) => {
 
     for (const [name, job] of jobs) {
       expect(
-        job.if ?? '',
-        `job "${name}" reads a Bitwarden secret and can run on pull_request`,
-      ).toMatch(/github\.event_name == 'push'/);
+        isPushOnly(job.if),
+        `job "${name}" reads a Bitwarden secret and can run on pull_request: ${job.if}`,
+      ).toBe(true);
     }
   });
 
@@ -81,9 +135,7 @@ describe.each(workflowFiles)('workflow %s', (file: string) => {
       expect(
         job.if ?? '',
         `job "${name}" reads a Bitwarden secret and can be dispatched from any branch`,
-      ).toMatch(
-        /github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/master'/,
-      );
+      ).toMatch(DISPATCH_FROM_MASTER);
     }
   });
 
@@ -95,6 +147,20 @@ describe.each(workflowFiles)('workflow %s', (file: string) => {
 
       expect(viaAction.length, `job "${name}" uses ${LOAD_ENV_ACTION}`).toBe(1);
       expect(inline, `job "${name}" calls bws directly`).toEqual([]);
+    }
+  });
+
+  it('checks out the built commit when triggered by workflow_run', () => {
+    if (!triggers(workflow).includes('workflow_run')) return;
+
+    for (const [name, job] of jobs) {
+      const checkout = (job.steps ?? []).find((step) =>
+        step.uses?.startsWith('actions/checkout@'),
+      );
+      expect(
+        checkout?.with?.ref ?? '',
+        `job "${name}" checks out the commit from workflow_run`,
+      ).toContain('github.event.workflow_run.head_sha');
     }
   });
 });

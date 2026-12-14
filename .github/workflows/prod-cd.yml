@@ -26,6 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Load runtime env from Bitwarden
@@ -65,7 +66,17 @@ jobs:
             echo "Writing .env from Bitwarden..."
             (umask 077 && printf '%s' "$ENV_B64" | base64 -d > .env.tmp)
             [ -s .env.tmp ] || { rm -f .env.tmp; echo "Empty env from Bitwarden!"; exit 1; }
-            [ -f .env ] && cp -p .env .env.bak
+            rm -f .env.bak
+            if [ -f .env ]; then cp -p .env .env.bak; fi
+
+            DEPLOY_OK=0
+            restore_env() {
+              if [ "$DEPLOY_OK" != 1 ] && [ -f .env.bak ]; then
+                mv .env.bak .env
+                echo "Deployment failed, restored previous .env"
+              fi
+            }
+            trap restore_env EXIT
             mv .env.tmp .env
 
             echo "Pulling latest Docker image..."
@@ -102,4 +113,5 @@ jobs:
             echo "Cleaning up old images..."
             docker image prune -f
 
+            DEPLOY_OK=1
             echo "Deployment completed successfully."

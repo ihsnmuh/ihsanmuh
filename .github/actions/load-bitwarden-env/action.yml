@@ -38,6 +38,7 @@ runs:
         OUTPUT: ${{ inputs.output }}
       run: |
         umask 077
+        trap 'rm -f "$OUTPUT.tmp"' EXIT
         bws secret list "$BW_PROJECT_ID" -o json \
           | node "$GITHUB_WORKSPACE/scripts/bitwarden-env.mjs" > "$OUTPUT.tmp"
         mv "$OUTPUT.tmp" "$OUTPUT"
