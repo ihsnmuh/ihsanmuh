@@ -30,8 +30,13 @@ const PRODUCTION_ENVIRONMENT = 'production';
 const LOAD_ENV_ACTION = './.github/actions/load-bitwarden-env';
 const PUSH_ONLY = /github\.event_name == 'push'/;
 const NEGATION = /!(?!=)/;
-const GITHUB_ENV_WRITE = />>\s*"?\$\{?GITHUB_ENV\}?"?/;
+const GITHUB_ENV_WRITE = /(?:>>\s*|\btee\b[^|;&<>]*?)"?\$\{?GITHUB_ENV\b\}?"?/;
 const EXPORTED_NAME = /(?:^|[\s'"])([A-Za-z_][A-Za-z0-9_]*)(?:=|<<)/g;
+const HEREDOC = /(?:^|\s)<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
+const HEREDOC_LINE = /^\s*([A-Za-z_][A-Za-z0-9_]*)(?:=|<<)/;
+const GROUP_WRITE = /\{(.*)\}\s*(?:>>|\|\s*tee\b)/;
+const COMMAND_SEPARATOR = /&&|\|\||;/;
+const OTHER_REDIRECT = /(?<!\d)>/;
 const DISPATCH_FROM_MASTER =
   "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'";
 const WORKFLOW_RUN_FROM_PUSH =
@@ -69,26 +74,60 @@ const isPushOnly = (condition: string | undefined): boolean =>
   !condition.includes('||') &&
   !condition.includes('pull_request');
 
+const namesIn = (text: string): string[] =>
+  [...text.matchAll(EXPORTED_NAME)].map((match) => match[1] ?? '');
+
 /**
- * Names a step's `run` script writes to `$GITHUB_ENV`. Throws on a write
- * whose variable name cannot be read, so it is never silently skipped.
+ * Names a step's `run` script writes to `$GITHUB_ENV` through `>>`, `tee`,
+ * a `{ ...; }` group or a heredoc. Only commands whose output reaches
+ * `$GITHUB_ENV` count. Throws on a write whose variable name cannot be
+ * read, so it is never silently skipped.
  */
-const githubEnvExports = (run: string): string[] =>
-  run
-    .split('\n')
-    .filter((line) => GITHUB_ENV_WRITE.test(line))
-    .flatMap((line) => {
-      const command = line.slice(0, line.search(GITHUB_ENV_WRITE));
-      const names = [...command.matchAll(EXPORTED_NAME)].map(
-        (match) => match[1] ?? '',
-      );
-      if (names.length === 0) {
-        throw new Error(
-          `Cannot read the variable written to $GITHUB_ENV: ${line.trim()}`,
-        );
+const githubEnvExports = (run: string): string[] => {
+  const lines = run.split('\n');
+  const names: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    if (!GITHUB_ENV_WRITE.test(line)) continue;
+
+    let found: string[];
+    const heredoc = line.match(HEREDOC);
+    const group = line.match(GROUP_WRITE);
+    if (heredoc) {
+      found = [];
+      for (
+        i += 1;
+        i < lines.length && lines[i]?.trim() !== heredoc[2];
+        i += 1
+      ) {
+        const name = lines[i]?.match(HEREDOC_LINE)?.[1];
+        if (name) found.push(name);
       }
-      return names;
-    });
+    } else if (group) {
+      found = (group[1] ?? '')
+        .split(COMMAND_SEPARATOR)
+        .filter((command) => !OTHER_REDIRECT.test(command))
+        .flatMap(namesIn);
+    } else {
+      found = line
+        .split(COMMAND_SEPARATOR)
+        .filter((command) => GITHUB_ENV_WRITE.test(command))
+        .flatMap((command) =>
+          namesIn(command.slice(0, command.search(GITHUB_ENV_WRITE))),
+        );
+    }
+
+    if (found.length === 0) {
+      throw new Error(
+        `Cannot read the variable written to $GITHUB_ENV: ${line.trim()}`,
+      );
+    }
+    names.push(...found);
+  }
+
+  return names;
+};
 
 /**
  * Splits a job condition into its top-level `||` clauses, without the
@@ -183,7 +222,13 @@ describe('workflow rule helpers', () => {
     ['echo "FOO=bar" >>"${GITHUB_ENV}"', ['FOO']],
     ['printf \'FOO=%s\\n\' "$x" >> "$GITHUB_ENV"', ['FOO']],
     ['echo "FOO<<EOF" >> "$GITHUB_ENV"', ['FOO']],
-    ['echo "A=1" && echo "B=2" >> "$GITHUB_ENV"', ['A', 'B']],
+    ['echo "A=1" && echo "B=2" >> "$GITHUB_ENV"', ['B']],
+    ['echo "X=1" > /tmp/a && echo "Y=2" >> "$GITHUB_ENV"', ['Y']],
+    ['{ echo "A=1"; echo "X=1" > /tmp/a; } >> "$GITHUB_ENV"', ['A']],
+    ['echo FOO=bar | tee -a $GITHUB_ENV', ['FOO']],
+    ['echo "FOO=bar" | tee -a "$GITHUB_ENV" > /dev/null', ['FOO']],
+    ['cat >> "$GITHUB_ENV" <<EOF\nFOO=bar\nBAR=baz\nEOF', ['FOO', 'BAR']],
+    ['tee -a "$GITHUB_ENV" <<\'EOF\'\nFOO=bar\nEOF\necho X=1', ['FOO']],
     ['{ echo "A=1"; echo "B=2"; } >> "$GITHUB_ENV"', ['A', 'B']],
     ['echo "FOO=bar" >> "$GITHUB_OUTPUT"', []],
   ])('githubEnvExports(%j) is %j', (run, expected) => {
@@ -193,6 +238,9 @@ describe('workflow rule helpers', () => {
   it('fails on a $GITHUB_ENV write whose variable name cannot be read', () => {
     expect(() =>
       githubEnvExports(`printf '%s=%s\\n' "$NAME" "$VALUE" >> "$GITHUB_ENV"`),
+    ).toThrow('Cannot read the variable written to $GITHUB_ENV');
+    expect(() =>
+      githubEnvExports('cat >> "$GITHUB_ENV" <<EOF\n$LINE\nEOF'),
     ).toThrow('Cannot read the variable written to $GITHUB_ENV');
   });
 });

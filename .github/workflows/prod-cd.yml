@@ -75,30 +75,44 @@ jobs:
             PREVIOUS_IMAGE=$(docker image inspect --format '{{.Id}}' "$IMAGE:latest" 2>/dev/null || true)
 
             ENV_APPLIED=0
+            ENV_WRITTEN=0
             CONTAINERS_STARTED=0
             finish_env() {
               if [ "$ENV_APPLIED" != 1 ]; then
+                if [ "$CONTAINERS_STARTED" = 1 ] && [ ! -f .env.bak ]; then
+                  docker compose stop || echo "Failed to stop the new containers!"
+                fi
                 if [ -f .env.bak ]; then
                   mv .env.bak .env
                   echo "Deployment failed, restored previous .env"
+                elif [ "$ENV_WRITTEN" = 1 ]; then
+                  rm -f .env
+                  echo "Deployment failed, removed the new .env (there was no previous .env)"
                 fi
                 if [ -n "$PREVIOUS_IMAGE" ]; then
                   docker tag "$PREVIOUS_IMAGE" "$IMAGE:latest" || echo "Failed to restore the previous image tag!"
-                  if [ "$CONTAINERS_STARTED" = 1 ]; then
-                    docker compose up -d --remove-orphans \
-                      && echo "Restarted the previous image with the previous .env" \
-                      || echo "Failed to restart the previous deployment!"
-                  fi
+                fi
+                if [ "$CONTAINERS_STARTED" = 1 ] && [ -f .env ]; then
+                  docker compose up -d --remove-orphans \
+                    && echo "Restarted the previous deployment with the previous .env" \
+                    || echo "Failed to restart the previous deployment!"
                 fi
               fi
               rm -f .env.bak
             }
             trap finish_env EXIT
             mv .env.tmp .env
+            ENV_WRITTEN=1
 
             echo "Pulling image $IMAGE:$IMAGE_TAG..."
             echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
             docker pull "$IMAGE:$IMAGE_TAG" || { docker logout; echo "Failed to pull image!"; exit 1; }
+            SERVICES=$(docker compose config --services) || { docker logout; echo "Failed to read compose services!"; exit 1; }
+            OTHER_SERVICES=$(printf '%s\n' "$SERVICES" | grep -vx app || true)
+            if [ -n "$OTHER_SERVICES" ]; then
+              echo "Pulling images for $(echo $OTHER_SERVICES)..."
+              docker compose pull $OTHER_SERVICES || { docker logout; echo "Failed to pull image!"; exit 1; }
+            fi
             docker logout
             docker tag "$IMAGE:$IMAGE_TAG" "$IMAGE:latest"
 
