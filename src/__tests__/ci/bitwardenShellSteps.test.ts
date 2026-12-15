@@ -159,21 +159,39 @@ describe('deploy script', () => {
 
   const OLD_ENV = "A='old'\n";
   const NEW_ENV = "A='new'\n";
+  const DEPLOY_SHA = 'abcdef0123456789abcdef0123456789abcdef01';
+  const PREVIOUS_IMAGE = 'sha256:previous';
 
   const deploy = ({
     failOn = '',
     health = 'healthy',
-  }: { failOn?: string; health?: string } = {}) => {
+    deploySha = DEPLOY_SHA,
+    previousEnv = true,
+    previousImage = PREVIOUS_IMAGE,
+    services = ['app'],
+  }: {
+    failOn?: string;
+    health?: string;
+    deploySha?: string;
+    previousEnv?: boolean;
+    previousImage?: string;
+    services?: string[];
+  } = {}) => {
     const appDir = path.join(tmp, 'apps/fe/ihsanmuh');
     fs.mkdirSync(appDir, { recursive: true });
-    fs.writeFileSync(path.join(appDir, '.env'), OLD_ENV);
+    if (previousEnv) fs.writeFileSync(path.join(appDir, '.env'), OLD_ENV);
 
+    const log = path.join(tmp, 'docker.log');
+    const failed = path.join(tmp, 'docker-failed');
     writeExecutable(
       path.join(bin, 'docker'),
       [
-        `[ "$*" = "${failOn}" ] && exit 1`,
+        `echo "$*" >> "${log}"`,
+        `if [ "$*" = "${failOn}" ] && [ ! -e "${failed}" ]; then touch "${failed}"; exit 1; fi`,
         'case "$*" in',
         '  "compose ps -q app") echo container ;;',
+        `  "image inspect"*) ${previousImage ? `echo ${previousImage}` : 'exit 1'} ;;`,
+        `  "compose config --services") printf '%s\\n' ${services.join(' ')} ;;`,
         `  inspect*) echo ${health} ;;`,
         'esac',
         'exit 0',
@@ -185,6 +203,7 @@ describe('deploy script', () => {
       ENV_B64: Buffer.from(NEW_ENV).toString('base64'),
       DOCKERHUB_USERNAME: 'user',
       DOCKERHUB_TOKEN: 'token',
+      DEPLOY_SHA: deploySha,
     });
 
     const read = (name: string) => {
@@ -192,7 +211,11 @@ describe('deploy script', () => {
       return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
     };
 
-    return { result, env: read('.env'), backup: read('.env.bak') };
+    const calls = fs.existsSync(log)
+      ? fs.readFileSync(log, 'utf8').trim().split('\n')
+      : [];
+
+    return { result, env: read('.env'), backup: read('.env.bak'), calls };
   };
 
   it('applies the new .env and removes the backup on success', () => {
@@ -203,30 +226,134 @@ describe('deploy script', () => {
     expect(backup).toBeNull();
   });
 
+  it('deploys the image built from the checked-out commit, not whatever latest points to', () => {
+    const { result, calls } = deploy();
+
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(calls).toContain('pull user/ihsanmuh-web:abcdef0');
+    expect(calls).toContain(
+      'tag user/ihsanmuh-web:abcdef0 user/ihsanmuh-web:latest',
+    );
+    expect(calls).not.toContain('compose pull');
+    expect(calls.indexOf('pull user/ihsanmuh-web:abcdef0')).toBeLessThan(
+      calls.indexOf('compose up -d --remove-orphans'),
+    );
+  });
+
+  it('refuses to deploy without a commit and keeps the previous .env', () => {
+    const { result, env, backup, calls } = deploy({ deploySha: '' });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toContain('No commit to deploy!');
+    expect(env).toBe(OLD_ENV);
+    expect(backup).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
   it.each([
-    'compose pull',
+    'pull user/ihsanmuh-web:abcdef0',
     'compose run --rm app node node_modules/prisma/build/index.js migrate deploy',
     'compose run --rm app node node_modules/prisma/build/index.js db seed',
-    'compose up -d --remove-orphans',
-  ])('restores the previous .env when "docker %s" fails', (failOn) => {
-    const { result, env, backup } = deploy({ failOn });
+  ])(
+    'restores the previous .env and image tag when "docker %s" fails',
+    (failOn) => {
+      const { result, env, backup, calls } = deploy({ failOn });
+
+      expect(result.status).not.toBe(0);
+      expect(env).toBe(OLD_ENV);
+      expect(backup).toBeNull();
+      expect(result.stdout).toContain('restored previous .env');
+      expect(calls.at(-1)).toBe(
+        `tag ${PREVIOUS_IMAGE} user/ihsanmuh-web:latest`,
+      );
+    },
+  );
+
+  it.each([
+    ['"docker compose up" fails', { failOn: 'compose up -d --remove-orphans' }],
+    ['the health check fails', { health: 'unhealthy' }],
+  ])('rolls back to the previous .env and image when %s', (_, options) => {
+    const { result, env, backup, calls } = deploy(options);
 
     expect(result.status).not.toBe(0);
     expect(env).toBe(OLD_ENV);
     expect(backup).toBeNull();
     expect(result.stdout).toContain('restored previous .env');
+    expect(calls.slice(-2)).toEqual([
+      `tag ${PREVIOUS_IMAGE} user/ihsanmuh-web:latest`,
+      'compose up -d --remove-orphans',
+    ]);
+    expect(result.stdout).toContain(
+      'Restarted the previous deployment with the previous .env',
+    );
+    expect(result.stdout).not.toContain(
+      'Failed to restart the previous deployment!',
+    );
   });
 
-  it.each([['the health check fails', { health: 'unhealthy' }]])(
-    'keeps the new .env the containers were started with when %s',
-    (_, options) => {
-      const { result, env, backup } = deploy(options);
+  it('restores the previous image tag when no .env existed before', () => {
+    const { result, env, backup, calls } = deploy({
+      previousEnv: false,
+      failOn:
+        'compose run --rm app node node_modules/prisma/build/index.js migrate deploy',
+    });
 
-      expect(result.status).not.toBe(0);
-      expect(env).toBe(NEW_ENV);
-      expect(backup).toBeNull();
-    },
-  );
+    expect(result.status).not.toBe(0);
+    expect(env).toBeNull();
+    expect(backup).toBeNull();
+    expect(result.stdout).toContain('removed the new .env');
+    expect(calls.at(-1)).toBe(`tag ${PREVIOUS_IMAGE} user/ihsanmuh-web:latest`);
+  });
+
+  it('restarts with the restored .env when there is no previous image', () => {
+    const { result, env, calls } = deploy({
+      previousImage: '',
+      health: 'unhealthy',
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(env).toBe(OLD_ENV);
+    expect(calls.filter((call) => call.startsWith('tag '))).toEqual([
+      'tag user/ihsanmuh-web:abcdef0 user/ihsanmuh-web:latest',
+    ]);
+    expect(calls.at(-1)).toBe('compose up -d --remove-orphans');
+    expect(result.stdout).toContain(
+      'Restarted the previous deployment with the previous .env',
+    );
+  });
+
+  it('stops the new containers and removes the new .env when none existed before', () => {
+    const { result, env, calls } = deploy({
+      previousEnv: false,
+      health: 'unhealthy',
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(env).toBeNull();
+    expect(calls).toContain('compose stop');
+    expect(calls.lastIndexOf('compose up -d --remove-orphans')).toBeLessThan(
+      calls.indexOf('compose stop'),
+    );
+  });
+
+  it('pulls the images of the other compose services, but not the app', () => {
+    const { result, calls } = deploy({ services: ['postgres', 'app'] });
+
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(calls).toContain('compose pull postgres');
+    expect(calls).not.toContain('compose pull');
+    expect(calls).not.toContain('compose pull app');
+    expect(calls.indexOf('compose pull postgres')).toBeLessThan(
+      calls.indexOf('logout'),
+    );
+  });
+
+  it('skips compose pull when the app is the only service', () => {
+    const { result, calls } = deploy();
+
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(calls.some((call) => call.startsWith('compose pull'))).toBe(false);
+  });
 
   it('does not fail or roll back when pruning old images fails', () => {
     const { result, env, backup } = deploy({ failOn: 'image prune -f' });
