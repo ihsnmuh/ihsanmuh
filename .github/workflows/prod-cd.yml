@@ -6,6 +6,7 @@ on:
     types:
       - completed
     branches: ['master']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,21 +18,44 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: production
     timeout-minutes: 15
-    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Load runtime env from Bitwarden
+        uses: ./.github/actions/load-bitwarden-env
+        with:
+          access-token: ${{ secrets.BW_ACCESS_TOKEN }}
+          project-id: ${{ secrets.BW_PROJECT_ID }}
+          output: ${{ runner.temp }}/deploy.env
+
+      - name: Encode env for transfer
+        shell: bash
+        run: |
+          ENV_B64=$(base64 -w0 < "$RUNNER_TEMP/deploy.env")
+          rm -f "$RUNNER_TEMP/deploy.env"
+          echo "::add-mask::$ENV_B64"
+          echo "ENV_B64=$ENV_B64" >> "$GITHUB_ENV"
+
       - name: Deploy using SSH
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.HOST }}
           username: ${{ secrets.USERNAME }}
           key: ${{ secrets.PRIVATE_KEY }}
           port: 22
-          envs: DOCKERHUB_USERNAME,DOCKERHUB_TOKEN
+          envs: DOCKERHUB_USERNAME,DOCKERHUB_TOKEN,ENV_B64,DEPLOY_SHA
           script: |
             set -e
 
@@ -39,10 +63,58 @@ jobs:
 
             cd ~/apps/fe/ihsanmuh/ || { echo "Directory not found!"; exit 1; }
 
-            echo "Pulling latest Docker image..."
+            echo "Writing .env from Bitwarden..."
+            (umask 077 && printf '%s' "$ENV_B64" | base64 -d > .env.tmp)
+            [ -s .env.tmp ] || { rm -f .env.tmp; echo "Empty env from Bitwarden!"; exit 1; }
+            rm -f .env.bak
+            if [ -f .env ]; then cp -p .env .env.bak; fi
+
+            IMAGE="${DOCKERHUB_USERNAME:-ihsanmuh}/ihsanmuh-web"
+            IMAGE_TAG=$(printf '%s' "$DEPLOY_SHA" | cut -c1-7)
+            [ -n "$IMAGE_TAG" ] || { rm -f .env.tmp .env.bak; echo "No commit to deploy!"; exit 1; }
+            PREVIOUS_IMAGE=$(docker image inspect --format '{{.Id}}' "$IMAGE:latest" 2>/dev/null || true)
+
+            ENV_APPLIED=0
+            ENV_WRITTEN=0
+            CONTAINERS_STARTED=0
+            finish_env() {
+              if [ "$ENV_APPLIED" != 1 ]; then
+                if [ "$CONTAINERS_STARTED" = 1 ] && [ ! -f .env.bak ]; then
+                  docker compose stop || echo "Failed to stop the new containers!"
+                fi
+                if [ -f .env.bak ]; then
+                  mv .env.bak .env
+                  echo "Deployment failed, restored previous .env"
+                elif [ "$ENV_WRITTEN" = 1 ]; then
+                  rm -f .env
+                  echo "Deployment failed, removed the new .env (there was no previous .env)"
+                fi
+                if [ -n "$PREVIOUS_IMAGE" ]; then
+                  docker tag "$PREVIOUS_IMAGE" "$IMAGE:latest" || echo "Failed to restore the previous image tag!"
+                fi
+                if [ "$CONTAINERS_STARTED" = 1 ] && [ -f .env ]; then
+                  docker compose up -d --remove-orphans \
+                    && echo "Restarted the previous deployment with the previous .env" \
+                    || echo "Failed to restart the previous deployment!"
+                fi
+              fi
+              rm -f .env.bak
+            }
+            trap finish_env EXIT
+            mv .env.tmp .env
+            ENV_WRITTEN=1
+
+            echo "Pulling image $IMAGE:$IMAGE_TAG..."
             echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
-            docker compose pull || { docker logout; echo "Failed to pull image!"; exit 1; }
+            docker pull "$IMAGE:$IMAGE_TAG" || { docker logout; echo "Failed to pull image!"; exit 1; }
+            SERVICES=$(docker compose config --services) || { docker logout; echo "Failed to read compose services!"; exit 1; }
+            OTHER_SERVICES=$(printf '%s\n' "$SERVICES" | grep -vx app || true)
+            if [ -n "$OTHER_SERVICES" ]; then
+              echo "Pulling images for $(echo $OTHER_SERVICES)..."
+              docker compose pull $OTHER_SERVICES || { docker logout; echo "Failed to pull image!"; exit 1; }
+            fi
             docker logout
+            docker tag "$IMAGE:$IMAGE_TAG" "$IMAGE:latest"
 
             echo "Running database migrations..."
             docker compose run --rm app node node_modules/prisma/build/index.js migrate deploy || { echo "Migration failed!"; exit 1; }
@@ -51,6 +123,7 @@ jobs:
             docker compose run --rm app node node_modules/prisma/build/index.js db seed || { echo "Seed failed!"; exit 1; }
 
             echo "Starting application..."
+            CONTAINERS_STARTED=1
             docker compose up -d --remove-orphans || { echo "Failed to start container!"; exit 1; }
 
             echo "Waiting for health check..."
@@ -69,8 +142,9 @@ jobs:
               exit 1
             fi
             echo "Container is healthy!"
+            ENV_APPLIED=1
 
             echo "Cleaning up old images..."
-            docker image prune -f
+            docker image prune -f || echo "Warning: failed to prune old images"
 
             echo "Deployment completed successfully."
