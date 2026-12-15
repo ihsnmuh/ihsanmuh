@@ -31,7 +31,7 @@ const LOAD_ENV_ACTION = './.github/actions/load-bitwarden-env';
 const PUSH_ONLY = /github\.event_name == 'push'/;
 const NEGATION = /!(?!=)/;
 const GITHUB_ENV_WRITE = />>\s*"?\$\{?GITHUB_ENV\}?"?/;
-const EXPORTED_NAME = /(?:^|[\s'"])([A-Za-z_][A-Za-z0-9_]*)(?:=|<<)/;
+const EXPORTED_NAME = /(?:^|[\s'"])([A-Za-z_][A-Za-z0-9_]*)(?:=|<<)/g;
 const DISPATCH_FROM_MASTER =
   "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'";
 const WORKFLOW_RUN_FROM_PUSH =
@@ -77,15 +77,17 @@ const githubEnvExports = (run: string): string[] =>
   run
     .split('\n')
     .filter((line) => GITHUB_ENV_WRITE.test(line))
-    .map((line) => {
+    .flatMap((line) => {
       const command = line.slice(0, line.search(GITHUB_ENV_WRITE));
-      const name = command.match(EXPORTED_NAME)?.[1];
-      if (!name) {
+      const names = [...command.matchAll(EXPORTED_NAME)].map(
+        (match) => match[1] ?? '',
+      );
+      if (names.length === 0) {
         throw new Error(
           `Cannot read the variable written to $GITHUB_ENV: ${line.trim()}`,
         );
       }
-      return name;
+      return names;
     });
 
 /**
@@ -181,6 +183,8 @@ describe('workflow rule helpers', () => {
     ['echo "FOO=bar" >>"${GITHUB_ENV}"', ['FOO']],
     ['printf \'FOO=%s\\n\' "$x" >> "$GITHUB_ENV"', ['FOO']],
     ['echo "FOO<<EOF" >> "$GITHUB_ENV"', ['FOO']],
+    ['echo "A=1" && echo "B=2" >> "$GITHUB_ENV"', ['A', 'B']],
+    ['{ echo "A=1"; echo "B=2"; } >> "$GITHUB_ENV"', ['A', 'B']],
     ['echo "FOO=bar" >> "$GITHUB_OUTPUT"', []],
   ])('githubEnvExports(%j) is %j', (run, expected) => {
     expect(githubEnvExports(run)).toEqual(expected);

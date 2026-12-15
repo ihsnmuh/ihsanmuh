@@ -77,9 +77,11 @@ jobs:
             ENV_APPLIED=0
             CONTAINERS_STARTED=0
             finish_env() {
-              if [ "$ENV_APPLIED" != 1 ] && [ -f .env.bak ]; then
-                mv .env.bak .env
-                echo "Deployment failed, restored previous .env"
+              if [ "$ENV_APPLIED" != 1 ]; then
+                if [ -f .env.bak ]; then
+                  mv .env.bak .env
+                  echo "Deployment failed, restored previous .env"
+                fi
                 if [ -n "$PREVIOUS_IMAGE" ]; then
                   docker tag "$PREVIOUS_IMAGE" "$IMAGE:latest" || echo "Failed to restore the previous image tag!"
                   if [ "$CONTAINERS_STARTED" = 1 ]; then

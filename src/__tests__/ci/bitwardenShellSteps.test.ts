@@ -166,17 +166,24 @@ describe('deploy script', () => {
     failOn = '',
     health = 'healthy',
     deploySha = DEPLOY_SHA,
-  }: { failOn?: string; health?: string; deploySha?: string } = {}) => {
+    previousEnv = true,
+  }: {
+    failOn?: string;
+    health?: string;
+    deploySha?: string;
+    previousEnv?: boolean;
+  } = {}) => {
     const appDir = path.join(tmp, 'apps/fe/ihsanmuh');
     fs.mkdirSync(appDir, { recursive: true });
-    fs.writeFileSync(path.join(appDir, '.env'), OLD_ENV);
+    if (previousEnv) fs.writeFileSync(path.join(appDir, '.env'), OLD_ENV);
 
     const log = path.join(tmp, 'docker.log');
+    const failed = path.join(tmp, 'docker-failed');
     writeExecutable(
       path.join(bin, 'docker'),
       [
         `echo "$*" >> "${log}"`,
-        `[ "$*" = "${failOn}" ] && exit 1`,
+        `if [ "$*" = "${failOn}" ] && [ ! -e "${failed}" ]; then touch "${failed}"; exit 1; fi`,
         'case "$*" in',
         '  "compose ps -q app") echo container ;;',
         `  "image inspect"*) echo ${PREVIOUS_IMAGE} ;;`,
@@ -271,6 +278,25 @@ describe('deploy script', () => {
       `tag ${PREVIOUS_IMAGE} user/ihsanmuh-web:latest`,
       'compose up -d --remove-orphans',
     ]);
+    expect(result.stdout).toContain(
+      'Restarted the previous image with the previous .env',
+    );
+    expect(result.stdout).not.toContain(
+      'Failed to restart the previous deployment!',
+    );
+  });
+
+  it('restores the previous image tag when no .env existed before', () => {
+    const { result, env, backup, calls } = deploy({
+      previousEnv: false,
+      failOn:
+        'compose run --rm app node node_modules/prisma/build/index.js migrate deploy',
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(env).toBe(NEW_ENV);
+    expect(backup).toBeNull();
+    expect(calls.at(-1)).toBe(`tag ${PREVIOUS_IMAGE} user/ihsanmuh-web:latest`);
   });
 
   it('does not fail or roll back when pruning old images fails', () => {
