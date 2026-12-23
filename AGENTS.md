@@ -8,7 +8,7 @@ No Cursor rules (`.cursor/rules/`, `.cursorrules`) or Copilot rules (`.github/co
 
 - Install: `yarn`
 - Dev server: `yarn dev` (http://localhost:3000)
-- Production build: `yarn build` (runs `next build` + `scripts/generate-rss.mjs` + `next-sitemap`)
+- Production build: `yarn build` (runs `next build` + `scripts/generate-rss.mjs` + `scripts/generate-llms.mjs` + `next-sitemap`)
 - Bundle analysis: `yarn build:analyze`
 - Start built app: `yarn start`
 - Lint: `yarn lint` (runs `eslint src/`)
